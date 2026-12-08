@@ -1,0 +1,14 @@
+{
+    "signal_mode": "integrated_area",
+    "signal_unit": "AU*nm",
+    "wavelength_min_nm": 500.0,
+    "wavelength_max_nm": 760.0,
+    "integration_method": "trapezoid",
+    "baseline_correction": "none",
+    "slope": null,
+    "intercept": null,
+    "r2": null,
+    "range_min": 0.0,
+    "range_max": 50.0,
+    "concentration_unit": "mg/L"
+}
