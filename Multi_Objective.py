@@ -32,6 +32,7 @@ from core.hardware.connections import campaign_connections, close_runner
 from core.hardware.measurement_ui import render_measurement_settings
 from core.hardware.uvvis_measurement import measurement_settings, measurement_session_updates
 from core.hardware.process_adapters import DEFAULT_PROCESS_ADAPTER
+from core.hardware.protocol_settings_ui import render_protocol_settings
 from core.hardware.protocol_scripts import (
     list_protocol_scripts,
     load_protocol_module,
@@ -458,6 +459,7 @@ if st.session_state.running_protocol_script:
         st.sidebar.caption(f"Using protocol: `{st.session_state.running_protocol_script}`")
     except Exception as exc:
         st.sidebar.error(f"Protocol load error: {exc}")
+render_protocol_settings("multi")
 # --- Simulation Mode Banner ---
 if st.session_state.simulation_mode != "off":
     st.warning("⚠️ Simulation Mode is ON — OPC hardware interaction is partially or fully disabled.")

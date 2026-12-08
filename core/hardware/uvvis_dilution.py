@@ -101,6 +101,17 @@ def collect_with_dilution(provider, settings, set_water_flow, on_attempt):
                 "measured_concentration": measured if math.isfinite(measured) else None,
             })
             result["dilution_history"] = list(history)
+            if raw.get("signal_mode") == "integrated_area":
+                # The history is embedded in campaign exports; its absolute
+                # signal statistics must identify area rather than peak units.
+                history[-1].update({key: raw[key] for key in (
+                    "signal_mode", "signal_unit", "wavelength_min_nm", "wavelength_max_nm",
+                    "integration_method", "baseline_correction")})
+                for key in tuple(history[-1]):
+                    if key == "absorbance_sd":
+                        history[-1]["integrated_area_sd_au_nm"] = history[-1].pop(key)
+                    elif "_au" in key:
+                        history[-1][key.replace("_au", "_au_nm")] = history[-1].pop(key)
             on_attempt(result, list(provider.reader.acquisitions), context)
             if raw.get("trend_enabled") and not raw.get("trend_accepted"):
                 # A drifting or invalid-time window is not a dilution range result.

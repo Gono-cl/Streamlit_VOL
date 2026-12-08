@@ -431,6 +431,7 @@ class ExperimentRunner(
 
         self.last_measurement_result = None
         self.last_degradation_result = None
+        self.last_protocol_result_fields = {}
         self._experiment_completed = False
         if objectives and "Degradation" in objectives:
             self._degradation_inlet(parameters)  # Reject an invalid denominator before preparation.

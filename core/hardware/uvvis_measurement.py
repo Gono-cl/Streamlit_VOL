@@ -13,10 +13,16 @@ import numpy as np
 
 from InlineAnalytics.SampleMeasurement.sample_measurement import SampleMeasurement
 from InlineAnalytics.Spectrometer.spectragryph_reader import SpectragryphReader
+from InlineAnalytics.Spectrometer.spectral_signal import SpectralSignal
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 UVVIS_DEFAULTS = {
+    "signal_mode": "single_wavelength",
+    "wavelength_min_nm": 500.0,
+    "wavelength_max_nm": 760.0,
+    "area_sd_threshold": None,
+    "area_trend_threshold": None,
     "spectra_folder": "",
     "file_pattern": "my_acquired_spectra_*.csv",
     "calibration_file": "InlineAnalytics/calibration_model.json",
@@ -78,6 +84,9 @@ class FreshSpectragryphReader(SpectragryphReader):
         self.last_acquisition_timestamp = None
 
     def get_latest_absorbance(self, target_wavelength=664.0):
+        return self.get_latest_signal(SpectralSignal(wavelength=target_wavelength))
+
+    def get_latest_signal(self, signal):
         deadline = time.monotonic() + self.timeout
         observed = {}
         last_error = None
@@ -104,13 +113,7 @@ class FreshSpectragryphReader(SpectragryphReader):
                         if (after.st_mtime_ns, after.st_size) != (modified, size):
                             observed.pop(path, None)
                             continue
-                        if not len(wavelength) or not np.all(np.isfinite(wavelength)) or not np.all(np.isfinite(absorbance)):
-                            raise ValueError("Spectrum contains empty or non-finite data.")
-                        if not float(wavelength.min()) <= target_wavelength <= float(wavelength.max()):
-                            raise ValueError(f"Spectrum does not cover {target_wavelength:g} nm.")
-                        index = int(np.argmin(np.abs(wavelength - target_wavelength)))
-                        measured_wavelength = float(wavelength[index])
-                        value = float(absorbance[index])
+                        measured_wavelength, value = signal.extract(wavelength, absorbance)
                     except (OSError, ValueError, IndexError) as exc:
                         last_error = exc
                     else:
@@ -122,6 +125,7 @@ class FreshSpectragryphReader(SpectragryphReader):
                             "read_timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                             "wavelength": measured_wavelength,
                             "absorbance": value,
+                            **signal.metadata(),
                         }
                         self.acquisitions.append(acquisition)
                         self.last_acquisition_timestamp = acquisition["timestamp"]
@@ -149,6 +153,16 @@ class UVVisMeasurement:
 
     def __init__(self, config: dict):
         self.config = {**UVVIS_DEFAULTS, **dict(config or {})}
+        if self.config["signal_mode"] not in ("single_wavelength", "integrated_area"):
+            raise ValueError("UV/VIS signal mode must be single_wavelength or integrated_area.")
+        if self.config["signal_mode"] == "integrated_area":
+            # Peak tolerances in AU cannot silently become area tolerances.
+            self.config["sd_threshold"] = self.config["area_sd_threshold"]
+            self.config["trend_threshold"] = self.config["area_trend_threshold"]
+            if self.config["trend_enabled"] and self.config["trend_threshold"] is None:
+                raise ValueError("Set an integrated-area drift limit in AU*nm before enabling the trend check.")
+            if self.config["stability_mode"] != "cv" and self.config["sd_threshold"] is None:
+                raise ValueError("Set an integrated-area SD limit in AU*nm before using SD or automatic mode.")
         self._validate_settings()
         self.calibration_file = resolve_path(self.config["calibration_file"])
         self.reader = FreshSpectragryphReader(
@@ -207,16 +221,24 @@ class UVVisMeasurement:
                 raise ValueError(f"Invalid UV/VIS '{key}'.")
 
     def _validate_model(self):
-        for key in ("slope", "intercept", "r2", "range_min", "range_max", "wavelength"):
+        signal = self.sample.signal_spec
+        if signal.mode != self.config["signal_mode"]:
+            raise ValueError("Selected UV/VIS signal mode does not match the saved calibration. Area measurements require an area calibration.")
+        if signal.mode == "integrated_area":
+            for key, expected in (("wavelength_min_nm", signal.lower), ("wavelength_max_nm", signal.upper)):
+                value = self.config[key]
+                if isinstance(value, bool) or not math.isfinite(float(value)) or float(value) != expected:
+                    raise ValueError("Selected integration range does not match the area calibration.")
+        for key in ("slope", "intercept", "r2", "range_min", "range_max"):
             value = self.sample.calibration_model.get(key)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"Calibration '{key}' must be a finite number.")
         sample = self.sample
-        if sample.slope == 0:
-            raise ValueError("Calibration slope must be nonzero.")
+        if sample.slope == 0 or (signal.mode == "integrated_area" and sample.slope < 0):
+            raise ValueError("Calibration slope must be nonzero (positive for integrated area).")
         if sample.range_min >= sample.range_max:
             raise ValueError("Calibration range_min must be less than range_max.")
-        if sample.wavelength <= 0 or not 0 <= sample.r2 <= 1:
+        if not 0 <= sample.r2 <= 1:
             raise ValueError("Calibration wavelength or R² is invalid.")
 
     def measure(self) -> dict:

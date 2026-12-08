@@ -40,6 +40,11 @@ def variable_units(variables=(), protocol_script=None):
             units[str(name)] = str(unit).strip()
     if protocol_script and Path(str(protocol_script)).stem == "MB_6_variables":
         units.update(MB_VARIABLE_UNITS)
+    if protocol_script and Path(str(protocol_script)).stem == "MB_voltage_flow":
+        units.update({"Voltage": "V", "flow_rate": "mL/min",
+                      "substrate_concentration": "mg/L", "electrolyte_concentration": "mol/L"})
+    if protocol_script and Path(str(protocol_script)).stem == "MB_current_density_flow":
+        units.update({**MB_VARIABLE_UNITS, "flow_rate": "mL/min"})
     return units
 
 
