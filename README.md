@@ -99,6 +99,8 @@ Protocol hooks can provide descriptive metadata, required parameter names, hardw
 
 The execution runner coordinates protocol calls, measurement collection, result handling, and cleanup. Protocol logic can therefore be maintained separately from the optimization pages and optimizer implementations.
 
+UV/Vis CSV measurements support single-wavelength absorbance and integrated spectral area. Each method requires a matching calibration and stability limits in the appropriate signal units. The offline `InlineAnalytics.build_area_calibration` helper fits an area calibration from saved standard spectra without controlling hardware; signal settings and separate peak/area limits are stored with campaign setups.
+
 ## Saved data
 
 VOL stores run metadata, experiment results, optimizer state, and supporting artifacts in local files. Reusable templates store configuration for future runs, while the experiment database supports browsing completed results.

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
+from InlineAnalytics.Spectrometer.spectral_signal import SpectralSignal
 
 
 class SampleMeasurement:
@@ -82,7 +83,7 @@ class SampleMeasurement:
             "stability_mode": self.stability_mode,
             "stability_criterion": criterion,
             "stability_threshold": threshold,
-            "stability_units": "AU" if criterion == "sd" else "%",
+            "stability_units": getattr(self, "signal_unit", "AU") if criterion == "sd" else "%",
             "stability_cv_threshold_pct": float(self.cv_threshold),
             "stability_sd_threshold_au": self.sd_threshold,
             "accepted": accepted,
@@ -170,6 +171,7 @@ class SampleMeasurement:
 
     def window_decision(self, values, timestamps, mean, sd, cv):
         stability = self.stability_decision(mean, sd, cv)
+        stability["signal_unit"] = getattr(self, "signal_unit", "AU")
         stability["dispersion_accepted"] = stability["accepted"]
         stability.update(self.trend_decision(values, timestamps))
         stability["accepted"] = bool(stability["dispersion_accepted"] and
@@ -187,6 +189,7 @@ class SampleMeasurement:
 
     @staticmethod
     def stability_failure_message(result):
+        unit = result.get("signal_unit", "AU")
         reasons = []
         if not result.get("dispersion_accepted", result["accepted"]):
             reasons.append(f"{result['stability_criterion'].upper()} exceeds "
@@ -195,9 +198,9 @@ class SampleMeasurement:
             if result.get("trend_error"):
                 reasons.append(f"trend check unavailable: {result['trend_error']}")
             else:
-                reasons.append(f"fitted drift {result['trend_absolute_change_au']:.6g} AU exceeds "
-                               f"{result['trend_threshold_au']:g} AU "
-                               f"({result['trend_direction']}, {result['trend_slope_au_per_min']:+.6g} AU/min)")
+                reasons.append(f"fitted drift {result['trend_absolute_change_au']:.6g} {unit} exceeds "
+                               f"{result['trend_threshold_au']:g} {unit} "
+                               f"({result['trend_direction']}, {result['trend_slope_au_per_min']:+.6g} {unit}/min)")
         return "; ".join(reasons)
 
 
@@ -216,6 +219,8 @@ class SampleMeasurement:
             model = json.load(file)
 
         self.calibration_model = model
+        self.signal_spec = SpectralSignal.from_model(model)
+        self.signal_unit = self.signal_spec.unit
         self.slope = model["slope"]
         self.intercept = model["intercept"]
         self.r2 = model["r2"]
@@ -223,7 +228,12 @@ class SampleMeasurement:
         self.range_min = model["range_min"]
         self.range_max = model["range_max"]
 
-        self.wavelength = model["wavelength"]
+        self.wavelength = self.signal_spec.wavelength
+
+    def _read_signal(self):
+        if self.signal_spec.mode == "integrated_area":
+            return self.reader.get_latest_signal(self.signal_spec)
+        return self.reader.get_latest_absorbance(self.wavelength)
 
 
     # =====================================================
@@ -402,9 +412,7 @@ class SampleMeasurement:
                 latest_file,
                 measured_wavelength,
                 absorbance
-            ) = self.reader.get_latest_absorbance(
-                self.wavelength
-            )
+            ) = self._read_signal()
 
             absorbance_values.append(
                 absorbance
@@ -423,7 +431,7 @@ class SampleMeasurement:
                 f"Replicate "
                 f"{replicate + 1}/"
                 f"{self.n_replicates}: "
-                f"{absorbance:.4f} AU"
+                f"{absorbance:.4f} {self.signal_unit}"
             )
 
             if replicate < self.n_replicates - 1:
@@ -448,12 +456,12 @@ class SampleMeasurement:
         print()
         print(
             f"Initial mean: "
-            f"{mean_absorbance:.4f} AU"
+            f"{mean_absorbance:.4f} {self.signal_unit}"
         )
 
         print(
             f"Initial SD: "
-            f"{sd_absorbance:.4f} AU"
+            f"{sd_absorbance:.4f} {self.signal_unit}"
         )
 
         print(
@@ -494,9 +502,7 @@ class SampleMeasurement:
                 latest_file,
                 measured_wavelength,
                 absorbance
-            ) = self.reader.get_latest_absorbance(
-                self.wavelength
-            )
+            ) = self._read_signal()
 
             absorbance_values.append(
                 absorbance
@@ -542,11 +548,11 @@ class SampleMeasurement:
 
             print(
                 f"New measurement: "
-                f"{absorbance:.4f} AU"
+                f"{absorbance:.4f} {self.signal_unit}"
             )
 
             print(
-                f"Rolling SD: {sd_absorbance:.6g} AU; CV: {cv_absorbance:.2f}%; "
+                f"Rolling SD: {sd_absorbance:.6g} {self.signal_unit}; CV: {cv_absorbance:.2f}%; "
                 f"criterion: {stability['stability_criterion'].upper()}"
             )
 
@@ -566,9 +572,9 @@ class SampleMeasurement:
                 f"{stability['stability_threshold']:g} {stability['stability_units']})"
             )
             if self.trend_enabled:
-                print(f"Trend accepted: fitted drift {stability['trend_fitted_change_au']:+.6g} AU; "
-                      f"slope {stability['trend_slope_au_per_min']:+.6g} AU/min; "
-                      f"limit {self.trend_threshold:g} AU.")
+                print(f"Trend accepted: fitted drift {stability['trend_fitted_change_au']:+.6g} {self.signal_unit}; "
+                      f"slope {stability['trend_slope_au_per_min']:+.6g} {self.signal_unit}/min; "
+                      f"limit {self.trend_threshold:g} {self.signal_unit}.")
 
         else:
 
@@ -608,9 +614,8 @@ class SampleMeasurement:
         # Mean wavelength
         # -------------------------------------------------
 
-        mean_wavelength = statistics.mean(
-            wavelength_values
-        )
+        mean_wavelength = (statistics.mean(wavelength_values)
+                           if self.signal_spec.mode == "single_wavelength" else None)
 
 
         # -------------------------------------------------
@@ -620,6 +625,7 @@ class SampleMeasurement:
         result = {
 
             **stability,
+            **self.signal_spec.metadata(),
 
             "timestamp":
                 datetime.now().isoformat(

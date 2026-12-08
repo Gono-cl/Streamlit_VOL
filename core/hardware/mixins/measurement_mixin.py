@@ -11,6 +11,7 @@ from core.objectives import degradation_percent
 
 from core.hardware.uvvis_measurement import UVVisMeasurement, MeasurementValidationError
 from core.hardware.uvvis_dilution import collect_with_dilution, validate_dilution_settings
+from InlineAnalytics.Spectrometer.spectral_signal import signal_column_labels
 
 
 class MeasurementMixin:
@@ -23,8 +24,9 @@ class MeasurementMixin:
     def measurement_result_fields(self):
         result = getattr(self, "last_measurement_result", None)
         degradation = dict(getattr(self, "last_degradation_result", None) or {})
+        protocol_fields = dict(getattr(self, "last_protocol_result_fields", None) or {})
         if not result:
-            return degradation
+            return {**protocol_fields, **degradation}
         fields = {
             "Measurement Source": "UV/VIS",
             "Concentration Unit": result["concentration_unit"],
@@ -62,7 +64,19 @@ class MeasurementMixin:
                 "UV/VIS Accepted": bool(result["dilution_used_for_result"]),
             })
         fields.update(degradation)
-        return fields
+        for key, value in protocol_fields.items():
+            fields.setdefault(key, value)
+        fields.update(self._uvvis_signal_fields(result, "UV/VIS "))
+        return signal_column_labels(fields, result.get("signal_unit", "AU"))
+
+    @staticmethod
+    def _uvvis_signal_fields(result, prefix=""):
+        return {prefix + label: result.get(key) for label, key in {
+            "Signal Mode": "signal_mode", "Signal Unit": "signal_unit",
+            "Integration Lower Wavelength (nm)": "wavelength_min_nm",
+            "Integration Upper Wavelength (nm)": "wavelength_max_nm",
+            "Integration Method": "integration_method", "Baseline Correction": "baseline_correction",
+        }.items() if key in result}
 
     @staticmethod
     def _uvvis_trend_fields(result, prefix=""):
@@ -175,7 +189,10 @@ class MeasurementMixin:
             # Optional protocol fields must not overwrite optical or dilution data.
             for key, value in acquisition.get("metadata", {}).items():
                 row.setdefault(key, value)
-            self.full_measurement_log.append(row)
+            row.update(self._uvvis_signal_fields(acquisition))
+            if acquisition.get("signal_mode") == "integrated_area":
+                row.pop("Wavelength (nm)", None)
+            self.full_measurement_log.append(signal_column_labels(row, acquisition.get("signal_unit", "AU")))
 
     def _collect_uvvis_measurements(self, iteration, parameters):
         provider = self._get_uvvis_measurement()

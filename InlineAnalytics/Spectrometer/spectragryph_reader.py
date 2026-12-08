@@ -179,3 +179,11 @@ class SpectragryphReader:
             absorbance[mask].mean()
 
         return average_absorbance
+
+    def get_latest_signal(self, signal):
+        """Use exactly the same spectral feature for standards and samples."""
+        latest_file = self.get_latest_file()
+        self.wait_until_file_ready(latest_file)
+        wavelength, absorbance = self.read_spectrum(latest_file)
+        measured_wavelength, value = signal.extract(wavelength, absorbance)
+        return latest_file, measured_wavelength, value
