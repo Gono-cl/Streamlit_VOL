@@ -1,4 +1,7 @@
 import streamlit as st
+from core.optimization.campaign_progress import (
+    restore_progress, read_pending, next_point, complete_point, write_pending, save_checkpoint,
+)
 from core.campaigns.variables import (
     clip_point, expanded_domains, optimizer_dimensions,
     parameters_from_row, point_from_row, read_campaign_data, reference_point, variable_axis, variable_domains,
@@ -510,6 +513,22 @@ if resume_file != "None" and st.sidebar.button("Load Previous Run"):
     st.session_state.multi_bo_qc_every_n_runs = int(metadata.get("bo_qc_sentinel_every_n_runs", st.session_state.get("multi_bo_qc_every_n_runs", 5)))
     st.session_state.multi_bo_qc_count = int(metadata.get("bo_qc_sentinel_count", st.session_state.get("multi_bo_qc_count", 0)))
     st.session_state.multi_bo_qc_history = list(metadata.get("bo_qc_sentinel_history", st.session_state.get("multi_bo_qc_history", [])))
+    try:
+        restored_progress = restore_progress(
+            metadata, st.session_state.variables,
+            [point_from_row(row, st.session_state.variables, allow_new_categories=True)
+             for row in st.session_state.experiment_data],
+            pending=read_pending(run_path),
+            saved_optimizer=st.session_state.optimizer,
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        st.error(f"Cannot restore campaign progress: {exc}")
+        st.stop()
+    st.session_state.initial_queue = restored_progress["initial_queue"]
+    st.session_state.pending_next_params = restored_progress["pending_next_params"]
+    st.session_state.reused_count = int(metadata.get("reused_count", 0))
+    st.session_state.stop_requested = False
+    st.session_state.multi_initialization_recovered = restored_progress["recovered_initialization"]
     st.session_state.optimization_running = True
     st.session_state.run_name = resume_file
 
@@ -542,6 +561,9 @@ if resume_file != "None" and st.sidebar.button("Load Previous Run"):
     st.session_state.opc_url = metadata.get("opc_url", st.session_state.opc_url)
     _queue_multi_deferred_updates(**widget_state_updates("multi", st.session_state))
     st.rerun()
+
+if st.session_state.get("multi_initialization_recovered", False):
+    st.info('Recovered the remaining initialization for this older campaign. Completed observations are retained; unsaved initial points were regenerated within the campaign bounds.')
 
 # --- Experiment Metadata ---
 themed_section_header("metadata", "Experiment Metadata")
@@ -1230,6 +1252,8 @@ if start_clicked:
                 reverse = (sort_direction == "Descending")
                 init_points = sorted(init_points, key=lambda x: x[idx], reverse=reverse)
         st.session_state.initial_queue = init_points
+        st.session_state.pending_next_params = None
+        st.session_state.multi_initialization_recovered = False
         st.session_state.reused_count = reused_count
 
 # --- Optimization Loop ---
@@ -1263,6 +1287,42 @@ if st.session_state.get("optimization_running", False):
     if bo_qc_enabled:
         st.markdown("### QC Sentinel Trend")
     qc_chart_placeholder = st.empty()
+
+    run_name = experiment_name.strip() if experiment_name.strip() else "multiobjective_experiment"
+    run_path = os.path.join(SAVE_DIR, run_name)
+
+    def _save_multi_checkpoint(*, clear_pending=False):
+        metadata = {
+            "variables": st.session_state.variables,
+            "reference_categories": st.session_state.get("multi_reference_categories", {}),
+            "objectives": objectives,
+            "objective_directions": {obj: st.session_state.get(f"{obj}_direction", "maximize") for obj in objectives},
+            "initial_experiments": int(initial_experiments),
+            "total_iterations": total_iterations,
+            "experiment_name": experiment_name,
+            "experiment_notes": experiment_notes,
+            "experiment_date": str(experiment_date),
+            "simulation_mode": st.session_state.simulation_mode,
+            "opc_url": st.session_state.opc_url,
+            "process_adapter": st.session_state.get("process_adapter", DEFAULT_PROCESS_ADAPTER),
+            "process_adapter_config": st.session_state.get("process_adapter_config", {}),
+            "running_protocol_script": st.session_state.get("running_protocol_script"),
+            "measurement_source_prefix": st.session_state.get("measurement_source_prefix", "OpusOPCSvr.HP-CZC3484P17->"),
+            "measurement_source_signal": st.session_state.get("measurement_source_signal", "PDA - mM"),
+            "init_strategy": init_strategy,
+            "random_seed": random_seed,
+            "acq_func": acq_func,
+            "reused_runs": reuse_runs,
+            "reused_count": st.session_state.get("reused_count", 0),
+            "reproducibility": st.session_state.get("multi_repro_report"),
+            "bo_qc_sentinel_enabled": bool(bo_qc_enabled),
+            "bo_qc_sentinel_every_n_runs": int(bo_qc_every_n_runs),
+            "bo_qc_sentinel_count": int(bo_qc_count),
+            "bo_qc_sentinel_history": list(qc_history),
+            **measurement_settings(runner.__dict__),
+        }
+        return save_checkpoint(run_path, experiment_data, optimizer, metadata,
+                               st.session_state.get("initial_queue", []), clear_pending=clear_pending)
 
     def _render_multi_qc_chart() -> None:
         if not bo_qc_enabled:
@@ -1300,6 +1360,7 @@ if st.session_state.get("optimization_running", False):
     _render_multi_qc_chart()
 
     with campaign_connections(runner):
+        metadata = _save_multi_checkpoint(clear_pending=st.session_state.get("pending_next_params") is None)
         while iteration < total_iterations and st.session_state.get("optimization_running", False):
             if st.session_state.get("stop_requested", False):
                 st.warning("Experiment stopped by user.")
@@ -1307,14 +1368,14 @@ if st.session_state.get("optimization_running", False):
                 st.session_state.stop_requested = False
                 break
 
-            # Use queued initial points first, else ask and clip to campaign bounds
-            if st.session_state.get("initial_queue"):
-                x = st.session_state.initial_queue.pop(0)
-            else:
-                x = optimizer.ask()
-                # Clip to campaign bounds to enforce current limits
-                campaign_bounds = variable_domains(st.session_state.variables)
-                x = clip_point(x, campaign_bounds)
+            x, initializing = next_point(
+                st.session_state.get("initial_queue", []),
+                st.session_state.get("pending_next_params"), lambda: clip_point(optimizer.ask(), variable_domains(st.session_state.variables)),
+            )
+            st.session_state.pending_next_params = x
+            write_pending(run_path, x, initializing, len(experiment_data),
+                          optimizer=None if initializing else optimizer)
+
             params = {name: val for (name, *_), val in zip(st.session_state.variables, x)}
             run_serial = int(iteration + 1 + bo_qc_count)
             try:
@@ -1344,9 +1405,12 @@ if st.session_state.get("optimization_running", False):
                 st.stop()
 
             optimizer.tell(x, y_multi)
+            complete_point(st.session_state.initial_queue, x, initializing)
+            st.session_state.pending_next_params = None
 
             row = {
                 "Experiment #": iteration + 1,
+                "Phase": "Initialization" if initializing else "Optimization",
                 "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 **params,
                 **{f"{obj}": result[obj] for obj in objectives},
@@ -1355,6 +1419,7 @@ if st.session_state.get("optimization_running", False):
             experiment_data.append(row)
             df_results = pd.DataFrame(experiment_data)
             raw_csv_path = runner.save_full_measurements_to_csv(experiment_name)
+            metadata = _save_multi_checkpoint(clear_pending=True)
 
             # --- Update charts inside the loop ---
 
@@ -1448,48 +1513,12 @@ if st.session_state.get("optimization_running", False):
                     st.warning(f"QC sentinel run failed after experiment {iteration}: {exc}")
                     st.session_state.optimization_running = False
 
+                metadata = _save_multi_checkpoint(clear_pending=True)
+
             progress_bar.progress(iteration / total_iterations)
             _render_multi_qc_chart()
             time.sleep(0.5)
 
-            # --- Save after each iteration ---
-            run_name = experiment_name.strip() if experiment_name.strip() else "multiobjective_experiment"
-            run_path = os.path.join(SAVE_DIR, run_name)
-            os.makedirs(run_path, exist_ok=True)
-            df_results.to_csv(os.path.join(run_path, "experiment_data.csv"), index=False)
-            with open(os.path.join(run_path, "optimizer.pkl"), "wb") as f:
-                pickle.dump(optimizer, f)
-            metadata = {
-                "variables": st.session_state.variables,
-                "reference_categories": st.session_state.get("multi_reference_categories", {}),
-                "objectives": objectives,
-                "objective_directions": {obj: st.session_state.get(f"{obj}_direction", "maximize") for obj in objectives},
-                "initial_experiments": int(initial_experiments),
-                "total_iterations": total_iterations,
-                "experiment_name": experiment_name,
-                "experiment_notes": experiment_notes,
-                "experiment_date": str(experiment_date),
-                "simulation_mode": st.session_state.simulation_mode,
-                "opc_url": st.session_state.opc_url,
-                "process_adapter": st.session_state.get("process_adapter", DEFAULT_PROCESS_ADAPTER),
-                "process_adapter_config": st.session_state.get("process_adapter_config", {}),
-                "running_protocol_script": st.session_state.get("running_protocol_script"),
-                "measurement_source_prefix": st.session_state.get("measurement_source_prefix", "OpusOPCSvr.HP-CZC3484P17->"),
-                "measurement_source_signal": st.session_state.get("measurement_source_signal", "PDA - mM"),
-                "init_strategy": init_strategy,
-                "random_seed": random_seed,
-                "acq_func": acq_func,
-                "reused_runs": reuse_runs,
-                "reused_count": st.session_state.get("reused_count", 0),
-                "reproducibility": st.session_state.get("multi_repro_report"),
-                "bo_qc_sentinel_enabled": bool(bo_qc_enabled),
-                "bo_qc_sentinel_every_n_runs": int(bo_qc_every_n_runs),
-                "bo_qc_sentinel_count": int(bo_qc_count),
-                "bo_qc_sentinel_history": list(qc_history),
-                **measurement_settings(runner.__dict__),
-            }
-            with open(os.path.join(run_path, "metadata.json"), "w") as f:
-                json.dump(metadata, f, indent=4)
 
     if iteration == total_iterations:
         st.success("✅ Multi-objective Optimization Complete!")

@@ -1,4 +1,7 @@
 import streamlit as st
+from core.optimization.campaign_progress import (
+    restore_progress, read_pending, next_point, complete_point, write_pending, save_checkpoint,
+)
 from core.campaigns.variables import (
     expanded_domains, optimizer_dimensions,
     parameters_from_row, point_from_row, read_campaign_data, reference_point, variable_axis, variable_domains,
@@ -493,6 +496,22 @@ if resume_file != "None" and st.sidebar.button("Load Previous Run"):
     st.session_state.single_bo_qc_every_n_runs = int(metadata.get("bo_qc_sentinel_every_n_runs", st.session_state.get("single_bo_qc_every_n_runs", 5)))
     st.session_state.single_bo_qc_count = int(metadata.get("bo_qc_sentinel_count", st.session_state.get("single_bo_qc_count", 0)))
     st.session_state.single_bo_qc_history = list(metadata.get("bo_qc_sentinel_history", st.session_state.get("single_bo_qc_history", [])))
+    try:
+        restored_progress = restore_progress(
+            metadata, st.session_state.variables,
+            [point_from_row(row, st.session_state.variables, allow_new_categories=True)
+             for row in st.session_state.experiment_data],
+            pending=read_pending(run_path),
+            saved_optimizer=st.session_state.optimizer,
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        st.error(f"Cannot restore campaign progress: {exc}")
+        st.stop()
+    st.session_state.initial_queue = restored_progress["initial_queue"]
+    st.session_state.pending_next_params = restored_progress["pending_next_params"]
+    st.session_state.reused_count = int(metadata.get("reused_count", 0))
+    st.session_state.stop_requested = False
+    st.session_state.single_initialization_recovered = restored_progress["recovered_initialization"]
     st.session_state.optimization_running = False
     st.session_state.runner = replace_experiment_runner(
         st.session_state.get("runner"),
@@ -512,18 +531,13 @@ if resume_file != "None" and st.sidebar.button("Load Previous Run"):
     st.session_state.optimization_running = True
     st.session_state.run_name = resume_file
     
-    # Load pending next parameters if they exist
-    pending_params_file = os.path.join(run_path, "pending_next_params.json")
-    if os.path.exists(pending_params_file):
-        with open(pending_params_file, "r") as f:
-            st.session_state.pending_next_params = json.load(f)
-        st.info(f"📋 Loaded pending parameters for experiment {len(df) + 1}")
-    else:
-        st.session_state.pending_next_params = None
     st.session_state.simulation_mode = metadata.get("simulation_mode", st.session_state.simulation_mode)
     st.session_state.opc_url = metadata.get("opc_url", st.session_state.opc_url)
     _queue_single_deferred_updates(**widget_state_updates("single", st.session_state))
     st.rerun()
+
+if st.session_state.get("single_initialization_recovered", False):
+    st.info('Recovered the remaining initialization for this older campaign. Completed observations are retained; unsaved initial points were regenerated within the campaign bounds.')
 
 # --- Experiment Metadata ---
 themed_section_header("metadata", "Experiment Metadata")
@@ -1181,6 +1195,8 @@ if col_start.button("▶ Start Optimization"):
                 reverse=(sort_direction == "Descending")
             )
     st.session_state.initial_queue = init_points
+    st.session_state.pending_next_params = None
+    st.session_state.single_initialization_recovered = False
     st.session_state.reused_count = reused_count
 
 # --- Edit results and refit optimizer ---
@@ -1222,8 +1238,8 @@ if st.session_state.get("experiment_data"):
                         continue
 
                 st.session_state.optimizer = new_opt
-                # Clear any initial queue to avoid replaying
-                st.session_state.initial_queue = []
+                # Editing completed observations does not consume unexecuted
+                # initialization points; retain their queue and pending point.
 
                 # Persist edited results to disk if a run path is known
                 run_name = st.session_state.get("run_name")
@@ -1275,6 +1291,35 @@ if st.session_state.get("optimization_running", False):
         st.markdown("### QC Sentinel Trend")
     qc_chart_placeholder = st.empty()
 
+    def _save_single_checkpoint(*, clear_pending=False):
+        metadata = {
+            "variables": st.session_state.variables,
+            "reference_categories": st.session_state.get("single_reference_categories", {}),
+            "response": response_to_optimize,
+            "initial_experiments": int(initial_experiments),
+            "total_iterations": total_iterations,
+            "opc_url": opc_url,
+            "simulation_mode": simulation_mode,
+            "process_adapter": st.session_state.get("process_adapter", DEFAULT_PROCESS_ADAPTER),
+            "process_adapter_config": st.session_state.get("process_adapter_config", {}),
+            "running_protocol_script": st.session_state.get("running_protocol_script"),
+            "measurement_source_prefix": st.session_state.get("measurement_source_prefix", "OpusOPCSvr.HP-CZC3484P17->"),
+            "measurement_source_signal": st.session_state.get("measurement_source_signal", "PDA - mM"),
+            "acq_func": acq_func,
+            "init_strategy": init_strategy,
+            "random_seed": random_seed,
+            "reused_runs": reuse_runs,
+            "reused_count": st.session_state.get("reused_count", 0),
+            "reproducibility": st.session_state.get("single_repro_report"),
+            "bo_qc_sentinel_enabled": bool(bo_qc_enabled),
+            "bo_qc_sentinel_every_n_runs": int(bo_qc_every_n_runs),
+            "bo_qc_sentinel_count": int(bo_qc_count),
+            "bo_qc_sentinel_history": list(qc_history),
+            **measurement_settings(runner.__dict__),
+        }
+        return save_checkpoint(run_path, experiment_data, optimizer, metadata,
+                               st.session_state.get("initial_queue", []), clear_pending=clear_pending)
+
     def _render_single_qc_chart() -> None:
         if not bo_qc_enabled:
             return
@@ -1303,17 +1348,16 @@ if st.session_state.get("optimization_running", False):
     _render_single_qc_chart()
 
     with campaign_connections(runner):
+        metadata = _save_single_checkpoint(clear_pending=st.session_state.get("pending_next_params") is None)
         while iteration < total_iterations and st.session_state.optimization_running:
-            # Check if we have pending parameters from a previous resume
-            if st.session_state.get("pending_next_params") is not None:
-                x = st.session_state.pending_next_params
-                st.session_state.pending_next_params = None  # Clear after use
-            # Use any queued initial points next
-            elif st.session_state.get("initial_queue"):
-                x = st.session_state.initial_queue.pop(0)
-            else:
-                x = optimizer.suggest()
-        
+            x, initializing = next_point(
+                st.session_state.get("initial_queue", []),
+                st.session_state.get("pending_next_params"), optimizer.suggest,
+            )
+            st.session_state.pending_next_params = x
+            write_pending(run_path, x, initializing, len(experiment_data),
+                          optimizer=None if initializing else optimizer)
+
             params = {name: val for (name, *_), val in zip(st.session_state.variables, x)}
             run_serial = int(iteration + 1 + bo_qc_count)
             try:
@@ -1336,9 +1380,12 @@ if st.session_state.get("optimization_running", False):
                 break
             y = -result[response_to_optimize]
             optimizer.observe(x, y)
+            complete_point(st.session_state.initial_queue, x, initializing)
+            st.session_state.pending_next_params = None
 
             row = {
                 "Experiment #": iteration + 1,
+                "Phase": "Initialization" if initializing else "Optimization",
                 "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 **params,
                 "Measurement": -y,
@@ -1349,51 +1396,7 @@ if st.session_state.get("optimization_running", False):
             df_results = pd.DataFrame(experiment_data)
             raw_csv_path = runner.save_full_measurements_to_csv(experiment_name)
 
-            os.makedirs(run_path, exist_ok=True)
-            df_results.to_csv(os.path.join(run_path, "experiment_data.csv"), index=False)
-            with open(os.path.join(run_path, "optimizer.pkl"), "wb") as f:
-                pickle.dump(optimizer, f)
-            metadata = {
-                "variables": st.session_state.variables,
-                "reference_categories": st.session_state.get("single_reference_categories", {}),
-                "response": response_to_optimize,
-                "initial_experiments": int(initial_experiments),
-                "total_iterations": total_iterations,
-                "opc_url": opc_url,
-                "simulation_mode": simulation_mode,
-                "process_adapter": st.session_state.get("process_adapter", DEFAULT_PROCESS_ADAPTER),
-                "process_adapter_config": st.session_state.get("process_adapter_config", {}),
-                "running_protocol_script": st.session_state.get("running_protocol_script"),
-                "measurement_source_prefix": st.session_state.get("measurement_source_prefix", "OpusOPCSvr.HP-CZC3484P17->"),
-                "measurement_source_signal": st.session_state.get("measurement_source_signal", "PDA - mM"),
-                "acq_func": acq_func,
-                "init_strategy": init_strategy,
-                "random_seed": random_seed,
-                "reused_runs": reuse_runs,
-                "reused_count": st.session_state.get("reused_count", 0),
-                "reproducibility": st.session_state.get("single_repro_report"),
-                "bo_qc_sentinel_enabled": bool(bo_qc_enabled),
-                "bo_qc_sentinel_every_n_runs": int(bo_qc_every_n_runs),
-                "bo_qc_sentinel_count": int(bo_qc_count),
-                "bo_qc_sentinel_history": list(qc_history),
-                **measurement_settings(runner.__dict__),
-            }
-            with open(os.path.join(run_path, "metadata.json"), "w") as f:
-                json.dump(metadata, f, indent=4)
-        
-            # Pre-generate and save next parameters for potential resume
-            if iteration + 1 < total_iterations:
-                if st.session_state.get("initial_queue"):
-                    next_x = st.session_state.initial_queue[0]  # Peek at next queued point
-                else:
-                    next_x = optimizer.suggest()  # Generate next suggestion
-                with open(os.path.join(run_path, "pending_next_params.json"), "w") as f:
-                    json.dump(next_x, f)
-            else:
-                # Remove pending params file if this is the last iteration
-                pending_file = os.path.join(run_path, "pending_next_params.json")
-                if os.path.exists(pending_file):
-                    os.remove(pending_file)
+            metadata = _save_single_checkpoint(clear_pending=True)
 
             # Progress line chart with non-zero baseline for better contrast
             y_vals = df_results[response_to_optimize]
@@ -1474,10 +1477,8 @@ if st.session_state.get("optimization_running", False):
                     st.warning(f"QC sentinel run failed after experiment {iteration}: {exc}")
                     st.session_state.optimization_running = False
 
-            metadata["bo_qc_sentinel_count"] = int(bo_qc_count)
-            metadata["bo_qc_sentinel_history"] = list(qc_history)
-            with open(os.path.join(run_path, "metadata.json"), "w") as f:
-                json.dump(metadata, f, indent=4)
+            if bo_qc_enabled and iteration > 0 and iteration % bo_qc_every_n_runs == 0:
+                metadata = _save_single_checkpoint(clear_pending=True)
             _render_single_qc_chart()
 
             time.sleep(1)

@@ -66,6 +66,8 @@ Saved setups remain available after restarting VOL. Select one under **Saved Cam
 
 Existing campaign templates are also listed as saved setups. To continue a run that already has results, use the separate saved-run resume controls.
 
+Saved runs preserve the ordered initialization queue and the pending experiment. **Load Previous Run** restores unfinished initialization before Bayesian proposals begin, in both optimization pages. A checkpoint is created before the first experiment, and an interrupted point remains pending until it completes successfully. Older runs without a saved queue recover the missing initialization points using their configured design method and accepted observations. See [campaign resume](docs/Campaign_Resume.md) for details.
+
 ### Variable types
 
 Both optimization pages provide a **Variable Type** selector:
