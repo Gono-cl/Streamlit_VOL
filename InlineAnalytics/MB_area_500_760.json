@@ -5,9 +5,9 @@
     "wavelength_max_nm": 760.0,
     "integration_method": "trapezoid",
     "baseline_correction": "none",
-    "slope": null,
-    "intercept": null,
-    "r2": null,
+    "slope": 1.7886,
+    "intercept": 1.8651,
+    "r2": 0.9981,
     "range_min": 0.0,
     "range_max": 50.0,
     "concentration_unit": "mg/L"

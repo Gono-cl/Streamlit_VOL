@@ -1,0 +1,121 @@
+{
+  "schema_version": 2,
+  "mode": "single",
+  "name": "MB 5 variables current and flow rate4",
+  "variables": [
+    {
+      "name": "flow_rate",
+      "unit": "ml/min",
+      "type": "continuous",
+      "lower": 0.5,
+      "upper": 1.0
+    },
+    {
+      "name": "current_density",
+      "unit": "mA/cm2",
+      "type": "continuous",
+      "lower": 3.0,
+      "upper": 6.0
+    },
+    {
+      "name": "substrate_concentration",
+      "unit": "mg/L",
+      "type": "continuous",
+      "lower": 100.0,
+      "upper": 200.0
+    },
+    {
+      "name": "electrolyte_concentration",
+      "unit": "M",
+      "type": "continuous",
+      "lower": 0.05,
+      "upper": 0.2
+    },
+    {
+      "name": "cell",
+      "unit": "",
+      "type": "categorical",
+      "categories": [
+        "EC1",
+        "EC2",
+        "EC3"
+      ]
+    }
+  ],
+  "optimization": {
+    "initial_experiments": 12,
+    "total_iterations": 24,
+    "acq_func": "EI",
+    "init_strategy": "LHS",
+    "random_seed": 42,
+    "initial_sort_by": "Do not sort",
+    "initial_sort_direction": "Ascending",
+    "reference_categories": {
+      "cell": "EC1"
+    },
+    "bo_qc_sentinel_enabled": false,
+    "bo_qc_sentinel_every_n_runs": 5,
+    "ui_mode": "Advanced",
+    "reproducibility": {
+      "enabled": false,
+      "method": "LHS",
+      "n_points": 8,
+      "patterns": [
+        "Immediate (A->A)",
+        "Bracketed (A->B->A)"
+      ],
+      "cyclic_repeats": 3,
+      "use_sentinel": true,
+      "sentinel_every_n_runs": 5,
+      "escalate_cleaning": true,
+      "max_cleaning_level": 2,
+      "block_on_fail": true,
+      "outlier_repeat_enabled": false,
+      "outlier_pair_rsd_pct": 5.0,
+      "outlier_gap_pct": 10.0,
+      "outlier_downgrade_conditional": true
+    },
+    "response": "Degradation"
+  },
+  "hardware": {
+    "simulation_mode": "off",
+    "opc_url": "http://em-nun:57080",
+    "use_autosampler": false,
+    "volume_to_collect": 3.0,
+    "process_adapter": "echem_4pump",
+    "process_adapter_config": {
+      "mb_max_current_a": 0.2,
+      "mb_voltage_ceiling_v": 5.0,
+      "mb_max_charge_f_mol": 160.0
+    },
+    "running_protocol_script": "MB_current_density_flow.py",
+    "measurement_source_prefix": "OpusOPCSvr.HP-CZC3484P17->",
+    "measurement_source_signal": "PDA - mM",
+    "measurement_backend": "uvvis",
+    "uvvis_config": {
+      "signal_mode": "integrated_area",
+      "wavelength_min_nm": 500.0,
+      "wavelength_max_nm": 760.0,
+      "area_sd_threshold": null,
+      "area_trend_threshold": 0.05,
+      "spectra_folder": "C:\\Users\\Labvision\\Desktop\\spectraMB",
+      "file_pattern": "my_acquired_spectra_*.csv",
+      "calibration_file": "InlineAnalytics/MB_area_500_760.json",
+      "concentration_unit": "mg/L",
+      "n_replicates": 3,
+      "replicate_interval": 5.0,
+      "cv_threshold": 5.0,
+      "stability_mode": "cv",
+      "sd_threshold": null,
+      "trend_enabled": false,
+      "trend_threshold": 0.01,
+      "max_extra_measurements": 20,
+      "spectrum_timeout": 30.0
+    }
+  },
+  "metadata": {
+    "experiment_name": "MB 5 variables current and flow rate4",
+    "experiment_date": "2026-12-08",
+    "notes": ""
+  }
+}
