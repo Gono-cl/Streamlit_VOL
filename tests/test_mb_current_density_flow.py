@@ -2,6 +2,8 @@
 import contextlib
 import io
 import math
+import os
+from datetime import datetime
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -9,6 +11,7 @@ from unittest.mock import Mock, call, patch
 from running_protocols import MB_current_density_flow as protocol
 from core.hardware.protocol_scripts import protocol_required_parameter_keys, list_protocol_scripts
 from tests.test_spm_refill import make_runner
+from tests import test_uvvis_dilution as dilution_helpers
 
 
 PARAMS={'current_density':20.0,'flow_rate':0.8,'substrate_concentration':100.0,
@@ -80,6 +83,22 @@ class OperatingPointTests(unittest.TestCase):
         self.assertAlmostEqual(op['applied_charge_F_mol'],old['applied_charge_F_mol'])
         self.assertAlmostEqual(op['flow_mb_ml_min'],old['flow_mb_ml_min']*5)
 
+    def test_dilution_wait_minimum_applies_to_new_and_saved_campaigns(self):
+        runner=SimpleNamespace(simulation_mode='off',measurement_backend='uvvis',uvvis_config=dict(CONFIG),adapter_config={})
+        self.assertEqual(protocol.uvvis_dilution_settings(runner,PARAMS)['settle_time_s'],20)
+        runner.uvvis_config['auto_dilution']={'settle_time_s':10}
+        self.assertEqual(protocol.uvvis_dilution_settings(runner,PARAMS)['settle_time_s'],20)
+        runner.adapter_config={'uvvis_dilution_wait_s':10}
+        self.assertEqual(protocol.uvvis_dilution_settings(runner,PARAMS)['settle_time_s'],20)
+        runner.adapter_config={'uvvis_dilution_wait_s':30}
+        self.assertEqual(protocol.uvvis_dilution_settings(runner,PARAMS)['settle_time_s'],30)
+        runner.adapter_config={};runner.uvvis_config['auto_dilution']['settle_time_s']=30
+        self.assertEqual(protocol.uvvis_dilution_settings(runner,PARAMS)['settle_time_s'],30)
+        for value in (0,-1,None,True,math.nan,math.inf):
+            with self.subTest(value=value),self.assertRaises(ValueError):
+                runner.adapter_config={'uvvis_dilution_wait_s':value}
+                protocol.uvvis_dilution_settings(runner,PARAMS)
+
 
 class HardwareTests(unittest.TestCase):
     def setUp(self):
@@ -146,11 +165,88 @@ class HardwareTests(unittest.TestCase):
         self.runner.opc.write_value.assert_not_called();self.runner.opc.read_value.assert_not_called()
         self.assertEqual(protocol.uvvis_acquisition_metadata(self.runner,PARAMS),{})
 
-    def test_cleaning_keeps_water_ethanol_water_and_pressure_settle(self):
+    def test_cleaning_runs_one_180_second_water_rinse_through_cell_and_uvvis(self):
         protocol.prepare_hardware(self.runner,PARAMS)
         protocol.stop_pumps(self.runner,PARAMS);self.runner._experiment_completed=True
-        self.sleep.reset_mock();protocol.cleanup(self.runner,PARAMS)
-        self.assertEqual(self.sleep.call_args_list,[call(90),call(120),call(5),call(90)])
+        self.sleep.reset_mock();self.runner.opc.write_value.reset_mock()
+        original_write=self.runner.opc.write_value.side_effect
+        def checked_write(tag,value,**kwargs):
+            if tag==protocol.PUMP_WATER_TAG and value>0:
+                values=self.runner.opc.values
+                self.assertEqual([values[t] for t,_ in protocol.POWER_OFF_TAGS],[0,1])
+                self.assertEqual(values[protocol.PUMP_CLEANING_TAG],0)
+                self.assertEqual([values[t] for t,_ in protocol.VALVE_ELECTROLYSIS_TAGS],[0,0])
+                self.assertEqual([values[t] for t,_ in protocol.UVVIS_MEASUREMENT_TAGS],[1,1])
+                self.assertEqual(values[protocol.CELL_INLET_VALVE_TAG],1)
+                self.assertEqual(self.runner.cell_valve.position,1)
+            return original_write(tag,value,**kwargs)
+        self.runner.opc.write_value.side_effect=checked_write
+        protocol.cleanup(self.runner,PARAMS)
+        self.assertEqual(self.sleep.call_args_list,[call(180)])
+        commands=self.runner.opc.write_value.call_args_list
+        self.assertEqual([c.args[1] for c in commands if c.args[0]==protocol.PUMP_WATER_TAG and c.args[1]>0],[2000])
+        self.assertFalse(any(c.args[0]==protocol.PUMP_CLEANING_TAG and c.args[1]>0 for c in commands))
+        self.assertFalse(any(c.args[0] in dict(protocol.VALVE_ELECTROLYSIS_TAGS) and c.args[1]==1 for c in commands))
+        self.assertEqual(self.runner.opc.values[protocol.PUMP_WATER_TAG],0)
+        self.assertEqual(self.runner.opc.values[protocol.PUMP_CLEANING_TAG],0)
+        self.assertEqual([self.runner.opc.values[t] for t,_ in protocol.UVVIS_WASTE_TAGS],[0,0])
+
+    def test_legacy_three_stage_settings_cannot_restore_ethanol_or_change_new_defaults(self):
+        self.runner.adapter_config={'cleaning_flow_ml_min':9,'cleaning_duration_s':15,
+            'cleaning_water_pre_duration_s':30,'cleaning_water_post_duration_s':30,
+            'cleaning_ethanol_duration_s':120,'cleaning_ethanol_flow_ml_min':2}
+        stages=protocol._cleaning_settings(self.runner)
+        self.assertEqual(len(stages),1)
+        self.assertEqual(stages[0]['tag'],protocol.PUMP_WATER_TAG)
+        self.assertEqual(stages[0]['flow_ml_min'],2)
+        self.assertEqual(stages[0]['duration_s'],180)
+
+    def test_water_only_settings_have_separate_positive_numeric_overrides(self):
+        self.runner.adapter_config={'cleaning_water_flow_ml_min':1.5,'cleaning_water_duration_s':240}
+        stage=protocol._cleaning_settings(self.runner)[0]
+        self.assertEqual((stage['command'],stage['duration_s']),(1500,240))
+        for key in ('cleaning_water_flow_ml_min','cleaning_water_duration_s'):
+            for value in (0,-1,True,None,math.inf,math.nan):
+                with self.subTest(key=key,value=value),self.assertRaises(ValueError):
+                    self.runner.adapter_config={key:value}
+                    protocol._cleaning_settings(self.runner)
+
+    def test_failed_water_start_attempts_both_stops_and_never_starts_ethanol(self):
+        protocol.prepare_hardware(self.runner,PARAMS)
+        protocol.stop_pumps(self.runner,PARAMS);self.runner._experiment_completed=True
+        original_write=self.runner.opc.write_value.side_effect
+        def lost_reply(tag,value,**kwargs):
+            original_write(tag,value,**kwargs)
+            return False if tag==protocol.PUMP_WATER_TAG and value>0 else True
+        self.runner.opc.write_value.side_effect=lost_reply
+        self.runner.opc.write_value.reset_mock();self.sleep.reset_mock()
+        with self.assertRaisesRegex(RuntimeError,'Required OPC write failed'):
+            protocol.cleanup(self.runner,PARAMS)
+        self.assertEqual(self.runner.opc.values[protocol.PUMP_WATER_TAG],0)
+        self.assertEqual(self.runner.opc.values[protocol.PUMP_CLEANING_TAG],0)
+        self.assertFalse(any(c.args[0]==protocol.PUMP_CLEANING_TAG and c.args[1]>0
+                             for c in self.runner.opc.write_value.call_args_list))
+
+    def test_failed_experiment_or_unverified_shutdown_does_not_start_rinse(self):
+        for completed,shutdown in ((False,True),(True,False)):
+            self.runner._experiment_completed=completed
+            self.runner._mb_feed_shutdown_confirmed=shutdown
+            protocol.cleanup(self.runner,PARAMS)
+        self.runner.opc.write_value.assert_not_called()
+
+    def test_unverified_stop_blocks_water_start_and_valve_changes(self):
+        protocol.prepare_hardware(self.runner,PARAMS)
+        protocol.stop_pumps(self.runner,PARAMS);self.runner._experiment_completed=True
+        original_write=self.runner.opc.write_value.side_effect
+        self.runner.opc.write_value.side_effect=lambda tag,value,**kwargs: (
+            False if tag==protocol.PUMP_WATER_TAG and value==0 else original_write(tag,value,**kwargs))
+        self.runner.opc.write_value.reset_mock();self.sleep.reset_mock()
+        with self.assertRaisesRegex(RuntimeError,'Cleaning-pump shutdown is uncertain'):
+            protocol.cleanup(self.runner,PARAMS)
+        commands=self.runner.opc.write_value.call_args_list
+        self.assertFalse(any(c.args[0]==protocol.PUMP_WATER_TAG and c.args[1]>0 for c in commands))
+        self.assertFalse(any(c.args[0] in dict(protocol.UVVIS_MEASUREMENT_TAGS) or
+                             c.args[0] in dict(protocol.VALVE_ELECTROLYSIS_TAGS) for c in commands))
 
     def test_final_window_summary_uses_measured_current_and_missing_values_fail(self):
         self.runner.opc.values[protocol.BKK_CURRENT_SET_TAG]=0.0948
@@ -170,3 +266,46 @@ class HardwareTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'electrical validation failed'):
             protocol.calculate_real_result(self.runner,40,PARAMS,['Degradation'],{})
         self.assertIsNone(self.runner.last_protocol_result_fields['Estimated Applied Charge (F/mol)'])
+
+
+class AreaFlowSpectra(dilution_helpers.FlowSpectra):
+    """Export area-calibrated spectra continuously, including during flow waits."""
+    def sleep(self,seconds):
+        self.delays.append(seconds)
+        self.now+=seconds
+        while self.next_export<=self.now:
+            self.index+=1
+            concentration=self.concentration/(1+self.water_flow/self.reaction_flow)
+            path=self.folder/f'my_acquired_spectra_{self.index:05d}.csv'
+            path.write_text('Simulated flow spectrum\nWavelength [nm],Absorbance\n'+
+                            ''.join(f'{wave},{concentration*0.01:.12g}\n' for wave in (450,500,630,760,800)),encoding='utf-8')
+            timestamp=1700000000.0+self.next_export
+            os.utime(path,(timestamp,timestamp))
+            self.next_export+=0.5
+
+
+class DilutionWaitIntegrationTests(unittest.TestCase):
+    def test_saved_10_second_wait_becomes_20_and_wait_spectra_are_not_used(self):
+        fixture=dilution_helpers.AutoDilutionTests()
+        fixture.setUp();self.addCleanup(fixture.tearDown)
+        fixture.model.pop('wavelength',None)
+        fixture.model.update({'signal_mode':'integrated_area','signal_unit':'AU*nm',
+            'wavelength_min_nm':500.0,'wavelength_max_nm':760.0,'integration_method':'trapezoid',
+            'baseline_correction':'none','slope':2.6,'intercept':0.0,'range_max':50.0})
+        fixture.write_model()
+        fixture.runner.uvvis_config.update(CONFIG,area_trend_threshold=0.5,auto_dilution={'settle_time_s':10})
+        fixture.runner.protocol_uvvis_dilution_fn=protocol.uvvis_dilution_settings
+        fixture.runner.protocol_uvvis_set_flow_fn=protocol.set_uvvis_dilution_flow
+        fixture.runner.protocol_uvvis_acquisition_metadata_fn=None
+        fixture.env=AreaFlowSpectra(fixture.root,0.8,concentration=80)
+        with fixture.env.running():
+            result=fixture.runner.run_experiment(PARAMS,objectives=['Concentration'])
+        self.assertAlmostEqual(result['Concentration'],80)
+        water_started=next(time for time,flow in fixture.env.events if flow>0)
+        diluted=[row for row in fixture.runner.full_measurement_log if row['Dilution Attempt']==2]
+        self.assertEqual(len(diluted),3)
+        self.assertTrue(all(datetime.fromisoformat(row['Timestamp']).timestamp()-1700000000.0+1e-6>=water_started+20
+                            for row in diluted))
+        self.assertTrue(all(row['Dilution Wait (s)']==20 for row in fixture.runner.full_measurement_log))
+        self.assertEqual(fixture.env.delays.count(20.0),3)
+        self.assertEqual(fixture.runner.uvvis_config['auto_dilution']['settle_time_s'],20)

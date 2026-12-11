@@ -188,7 +188,7 @@ PUMP_ANALYTICAL_DILUTION_TAG = (
     "Hitec_OPC_DA20_Server->E_CHEM:PUMP3.W1"
 )
 ANALYTICAL_DILUTION_MAX_FLOW_ML_MIN = 3.33
-ANALYTICAL_DILUTION_WAIT_S = 10.0
+ANALYTICAL_DILUTION_WAIT_S = 20.0
 ANALYTICAL_DILUTION_MAX_ATTEMPTS = 6
 
 
@@ -206,12 +206,16 @@ def uvvis_dilution_settings(runner, parameters):
     maximum = float(maximum)
     if not math.isfinite(maximum) or not 0 < maximum <= ANALYTICAL_DILUTION_MAX_FLOW_ML_MIN:
         raise ValueError(f"MB Pump 3 dilution limit must be positive and no greater than {ANALYTICAL_DILUTION_MAX_FLOW_ML_MIN:g} mL/min.")
+    wait = _positive_number(config.get("uvvis_dilution_wait_s", saved.get(
+        "settle_time_s", ANALYTICAL_DILUTION_WAIT_S)), "UV/VIS dilution settling wait (s)")
+    # Older saved campaigns contain 10 s. Apply the new minimum on resume too,
+    # while retaining longer waits configured for additional transport volume.
+    wait = max(ANALYTICAL_DILUTION_WAIT_S, wait)
     return {
         "reaction_flow_ml_min": op["total_flow_ml_min"],
         "inlet_concentration_mg_L": op["mb_target_mg_L"],
         "max_water_flow_ml_min": maximum,
-        "settle_time_s": config.get("uvvis_dilution_wait_s", saved.get(
-            "settle_time_s", ANALYTICAL_DILUTION_WAIT_S)),
+        "settle_time_s": wait,
         "max_attempts": config.get("uvvis_dilution_max_attempts", saved.get(
             "max_attempts", ANALYTICAL_DILUTION_MAX_ATTEMPTS)),
     }
@@ -236,12 +240,11 @@ def set_uvvis_dilution_flow(runner, flow_ml_min):
 PUMP_CLEANING_TAG = "Hitec_OPC_DA20_Server-%3EE_CHEM%3APUMP_6.W1"
 # ROT_VALVE is now the cell INLET selector. The external USB AMF valve is
 # the matching OUTLET selector. Both use ports 1/2/3 for EC1/EC2/EC3.
-# Pump 6 supplies ethanol directly; Pump 2 supplies water.
+# Pump 2 supplies the single water rinse through the reaction path.
+# Pump 6 remains stopped; retain its stop/readback interlocks.
 CELL_INLET_VALVE_TAG = "Hitec_OPC_DA20_Server-%3EE_CHEM%3AROT_VALVE.POS"
 CLEANING_FLOW_ML_MIN = 2.0
-CLEANING_WATER_PRE_DURATION_S = 90.0
-CLEANING_ETHANOL_DURATION_S = 120.0
-CLEANING_WATER_POST_DURATION_S = 90.0
+CLEANING_WATER_DURATION_S = 180.0
 CLEANING_PUMP_STOP_SETTLE_S = 5.0
 
 # V_02 selects electrolysis (0) or cleaning (1).
@@ -1706,7 +1709,6 @@ def autosampler_flow_rate(
 
 def _cleaning_settings(runner):
     config = getattr(runner, "adapter_config", {}) or {}
-    _delay_setting(runner, "cleaning_pump_stop_settle_s", CLEANING_PUMP_STOP_SETTLE_S)
 
     def positive(value, description):
         try:
@@ -1717,24 +1719,15 @@ def _cleaning_settings(runner):
             raise ValueError(f"{description} must be finite and positive.")
         return number
 
-    stages = []
-    for key, label, tag, mode, default_duration in (
-        ("water_pre", "Water before ethanol", PUMP_WATER_TAG, "electrolysis", CLEANING_WATER_PRE_DURATION_S),
-        ("ethanol", "Ethanol", PUMP_CLEANING_TAG, "cleaning", CLEANING_ETHANOL_DURATION_S),
-        ("water_post", "Final water", PUMP_WATER_TAG, "electrolysis", CLEANING_WATER_POST_DURATION_S),
-    ):
-        flow = positive(config.get(f"cleaning_{key}_flow_ml_min", config.get(
-            "cleaning_flow_ml_min", CLEANING_FLOW_ML_MIN)), "Cleaning flow (mL/min)")
-        # Preserve explicit older Pump 6 duration overrides for its ethanol step.
-        fallback_duration = config.get("cleaning_duration_s", default_duration) if key == "ethanol" else default_duration
-        duration = positive(config.get(f"cleaning_{key}_duration_s", fallback_duration), "Cleaning duration (s)")
-        command = round(flow * (1000.0 if tag == PUMP_WATER_TAG else 1.0), 4)
-        if not math.isfinite(command) or command <= 0:
-            raise ValueError("Cleaning flow cannot be represented by the pump command.")
-        stages.append({"label": label, "tag": tag, "mode": mode,
-                       "flow_ml_min": flow, "command": command, "duration_s": duration})
-    # cleaning_water_port is ignored; ROT_VALVE always selects the cell inlet.
-    return stages
+    # Separate water-only keys prevent saved ethanol/three-stage overrides from
+    # changing this new rinse or restoring the solvent stage on resume.
+    flow = positive(config.get("cleaning_water_flow_ml_min", CLEANING_FLOW_ML_MIN), "Water cleaning flow (mL/min)")
+    duration = positive(config.get("cleaning_water_duration_s", CLEANING_WATER_DURATION_S), "Water cleaning duration (s)")
+    command = round(flow * 1000.0, 4)  # Pump 2 uses uL/min.
+    if not math.isfinite(command) or command <= 0:
+        raise ValueError("Water cleaning flow cannot be represented by the pump command.")
+    return [{"label": "Water", "tag": PUMP_WATER_TAG, "mode": "electrolysis",
+             "flow_ml_min": flow, "command": command, "duration_s": duration}]
 
 
 def _stop_cleaning_flows(runner):
@@ -1761,16 +1754,16 @@ def _verify_cleaning_idle(runner, cell_port):
 
 
 def cleanup(runner, parameters):
-    """Rinse the selected cell and UV/Vis path with water, ethanol, then water.
+    """Rinse the selected cell and UV/Vis path with water through Pump 2.
 
     Called after feed shutdown. Failed experiments or unverified shutdowns
-    never start cleaning flows. Pump 2 supplies water through V_02=0 and
-    Pump 6 supplies ethanol through V_02=1. V_01=1 sends all three rinses
-    through UV/Vis. Pumps stop before switching V_02; both cell selectors
-    stay on the selected cell. The separate SPM contents are retained.
+    never start cleaning flows. Pump 2 supplies water through V_02=0;
+    V_01=1 sends the rinse through UV/Vis. Pump 6 stays stopped. Pumps stop
+    before valve changes; both cell selectors stay on the selected cell.
+    The separate SPM contents are retained.
     """
     if runner.simulation_mode not in ("off", "hybrid"):
-        print("Full simulation mode: skipping water/ethanol/water cleaning.")
+        print("Full simulation mode: skipping water-only cleaning.")
         return
     if not getattr(runner, "_experiment_completed", True):
         print("Experiment failed: skipping automatic cleaning; shutdown only.")
@@ -1800,9 +1793,6 @@ def cleanup(runner, parameters):
             # Mark motion uncertain before starting; a lost reply can leave a pump running.
             runner._mb_cleaning_active = True
             runner._mb_feed_shutdown_confirmed = False
-            if stage["tag"] == PUMP_CLEANING_TAG:
-                # Set before the write: a lost start reply may leave Pump 6 on.
-                runner._mb_ethanol_needs_settle = True
             _required_write(runner, stage["tag"], stage["command"])
             _verify_opc_values(runner, ((stage["tag"], stage["command"]),), "cleaning flow command")
             time.sleep(stage["duration_s"])
@@ -1838,11 +1828,11 @@ def cleanup(runner, parameters):
         runner._mb_feed_shutdown_confirmed = False
         raise error
     runner._mb_feed_shutdown_confirmed = True
-    print("Water/ethanol/water cleaning complete; pumps stopped, electrolysis mode and waste route restored.")
+    print("Water-only cleaning complete; pumps stopped, electrolysis mode and waste route restored.")
 
 
 def cleaning_electrochemical_cell(runner):
-    """Use the same MB water/ethanol/water sequence for maintenance cleaning."""
+    """Use the same MB water-only rinse for maintenance cleaning."""
     if runner.simulation_mode not in ("off", "hybrid"):
         return
     if getattr(runner, "closed", False):
@@ -1861,7 +1851,7 @@ def cleaning_electrochemical_cell(runner):
 def protocol_info():
     return {
         "title": "MB - current density, reactor flow and integrated UV/Vis area",
-        "description": "Five inputs; fixed Na2SO4 on SPM port 2. Integrate 500-760 nm using an area calibration. Applied charge is calculated and logged. Set the current cap in the sidebar.",
+        "description": "Five inputs; fixed Na2SO4 on SPM port 2. Integrate 500-760 nm using an area calibration. Applied charge is calculated and logged. Set the current cap in the sidebar. Water-only cleaning: Pump 2 at 2 mL/min for 180 s.",
         "documentation": "docs/MB_Current_Density_Flow_Protocol.md",
     }
 
