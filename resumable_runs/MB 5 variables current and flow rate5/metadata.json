@@ -1,0 +1,105 @@
+{
+    "variables": [
+        [
+            "flow_rate",
+            0.5,
+            1.0,
+            "ml/min",
+            "continuous"
+        ],
+        [
+            "current_density",
+            3.0,
+            6.0,
+            "mA/cm2",
+            "continuous"
+        ],
+        [
+            "substrate_concentration",
+            100.0,
+            200.0,
+            "mg/L",
+            "continuous"
+        ],
+        [
+            "electrolyte_concentration",
+            0.05,
+            0.2,
+            "M",
+            "continuous"
+        ],
+        [
+            "cell",
+            [
+                "EC1",
+                "EC2",
+                "EC3"
+            ],
+            null,
+            "",
+            "categorical"
+        ]
+    ],
+    "reference_categories": {
+        "cell": "EC1"
+    },
+    "response": "Degradation",
+    "initial_experiments": 12,
+    "total_iterations": 24,
+    "opc_url": "http://em-nun:57080",
+    "simulation_mode": "off",
+    "process_adapter": "echem_4pump",
+    "process_adapter_config": {
+        "mb_max_current_a": 0.2,
+        "mb_voltage_ceiling_v": 5.0,
+        "mb_max_charge_f_mol": 160.0
+    },
+    "running_protocol_script": "MB_current_density_flow.py",
+    "measurement_source_prefix": "OpusOPCSvr.HP-CZC3484P17->",
+    "measurement_source_signal": "PDA - mM",
+    "acq_func": "EI",
+    "init_strategy": "LHS",
+    "random_seed": 42,
+    "reused_runs": [],
+    "reused_count": 0,
+    "reproducibility": null,
+    "bo_qc_sentinel_enabled": false,
+    "bo_qc_sentinel_every_n_runs": 5,
+    "bo_qc_sentinel_count": 0,
+    "bo_qc_sentinel_history": [],
+    "measurement_backend": "uvvis",
+    "uvvis_config": {
+        "signal_mode": "integrated_area",
+        "wavelength_min_nm": 500.0,
+        "wavelength_max_nm": 760.0,
+        "area_sd_threshold": null,
+        "area_trend_threshold": 0.05,
+        "spectra_folder": "C:\\Users\\Labvision\\Desktop\\spectraMB",
+        "file_pattern": "my_acquired_spectra_*.csv",
+        "calibration_file": "InlineAnalytics/MB_area_500_760.json",
+        "concentration_unit": "mg/L",
+        "n_replicates": 5,
+        "replicate_interval": 5.0,
+        "cv_threshold": 5.0,
+        "stability_mode": "cv",
+        "sd_threshold": null,
+        "trend_enabled": false,
+        "trend_threshold": 0.01,
+        "max_extra_measurements": 20,
+        "spectrum_timeout": 30.0,
+        "expected_calibration_id": "7c7b3b0f6906195ffb7117032a32756028e4f923c034adafbff01d70fe246c2e",
+        "auto_dilution": {
+            "max_water_flow_ml_min": 3.33,
+            "settle_time_s": 20.0,
+            "max_attempts": 6,
+            "target_concentration_mg_L": 25.0
+        }
+    },
+    "initialization_state": {
+        "version": 1,
+        "planned_observations": 12,
+        "completed_observations": 12,
+        "checkpoint_observations": 20,
+        "remaining_points": []
+    }
+}
